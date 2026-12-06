@@ -1,0 +1,105 @@
+import type { DurableMap } from "./persistence/durable-map.ts";
+import { orgId as configOrgId } from "./config.ts";
+import { parseScopeId, scopeId, type ScopeId } from "./types.ts";
+
+export const FEATURES = {
+  personas: {
+    label: "Bots",
+    hint: "Lets the selected people create, share and chat with bots: reusable agents with their own instructions, skills and credentials.",
+  },
+  inbox_loops: { label: "Inbox Loops" },
+  meeting_recorder: {
+    label: "Meeting recorder",
+    personalOnly: true,
+    hint: "Lets the selected people's QM desktop app record their meetings into a private conversation, where QM briefs them, checks claims and writes the meeting up. Their Mac transcribes the microphone and computer audio itself and sends only text, unless they choose OpenAI transcription in the app, which sends the audio to OpenAI, needs the instance's OpenAI key, and keeps none of it. The desktop app ignores meetings while this is off.",
+  },
+  external_app_sharing: { label: "External app sharing (public links, outside emails)" },
+  loop_triage: { label: "Loop triage (prioritize and consolidate)" },
+  team_scopes: { label: "Team scopes" },
+  ui_canvas: {
+    label: "UI canvas and UI state (agent code runs in the page)",
+    personalOnly: true,
+    hint: "Lets the agent read the selected people's whole web UI and place live HTML/CSS/JS panels in their conversations. Canvas code runs unsandboxed in their page with their full session: it can do anything they can, including answering approvals. Personal scopes only. Turning it off stops canvases from loading on the next page load.",
+  },
+  web_notifications: {
+    label: "Reply notifications (experimental)",
+    personalOnly: true,
+    hint: "Offers the selected people desktop app and iPhone app notifications for replies in web conversations they aren't viewing. Turning it off stops their notifications at the next reply; the prompt and setting disappear on their next page load.",
+  },
+} as const satisfies Record<string, { label: string; personalOnly?: boolean; hint?: string }>;
+export type FeatureName = keyof typeof FEATURES;
+export const FEATURE_NAMES = Object.keys(FEATURES) as FeatureName[];
+
+export interface FeatureFlagRecord {
+  featureName: FeatureName;
+  enabledScopes: ScopeId[];
+  updatedAt: number;
+  updatedBy: string;
+}
+
+export interface FeatureFlagStore {
+  list(): Promise<FeatureFlagRecord[]>;
+  get(featureName: FeatureName): Promise<FeatureFlagRecord | null>;
+  enabled(featureName: FeatureName, scope: ScopeId): Promise<boolean>;
+  enabledFor(scope: ScopeId): Promise<ReadonlySet<FeatureName>>;
+  setEnabled(featureName: FeatureName, scope: ScopeId, on: boolean, updatedBy: string): Promise<FeatureFlagRecord>;
+}
+
+export function createFeatureFlagStore(
+  backing: DurableMap<FeatureFlagRecord>,
+  opts: { now?: () => number } = {},
+): FeatureFlagStore {
+  const orgScope = scopeId("org", configOrgId());
+  const now = opts.now ?? Date.now;
+  const key = (featureName: FeatureName) => featureName;
+  const list = async () => (await backing.all()).filter((row) => FEATURE_NAMES.includes(row.featureName));
+  const enabledFor = async (scope: ScopeId): Promise<ReadonlySet<FeatureName>> =>
+    new Set(
+      (await list())
+        .filter((row) => row.enabledScopes.includes(orgScope) || row.enabledScopes.includes(scope))
+        .map((row) => row.featureName),
+    );
+  return {
+    list,
+    get: (featureName) => backing.get(key(featureName)),
+    enabled: async (featureName, scope) => (await enabledFor(scope)).has(featureName),
+    enabledFor,
+    async setEnabled(featureName, scope, on, updatedBy) {
+      if (!updatedBy.trim()) throw new Error("feature flag updater must not be empty");
+      const current = await backing.get(key(featureName));
+      const scopes = new Set(current?.enabledScopes ?? []);
+      if (on) scopes.add(scope);
+      else scopes.delete(scope);
+      const record = {
+        featureName,
+        enabledScopes: [...scopes].sort(),
+        updatedAt: now(),
+        updatedBy,
+      };
+      await backing.put(key(featureName), record);
+      return record;
+    },
+  };
+}
+
+export async function enabledPeople(
+  flags: Pick<FeatureFlagStore, "get">,
+  featureName: FeatureName,
+): Promise<readonly string[] | "everyone"> {
+  const scopes = (await flags.get(featureName))?.enabledScopes ?? [];
+  if (scopes.includes(scopeId("org", configOrgId()))) return "everyone";
+  return scopes.flatMap((scope) => {
+    const parsed = parseScopeId(scope);
+    return parsed.kind === "personal" ? [parsed.ref] : [];
+  });
+}
+
+export const EXTERNAL_APP_SHARING_OFF =
+  "sharing apps outside the organization is turned off; an org admin can enable the external_app_sharing flag";
+
+export function externalAppSharingAllowed(
+  flags: FeatureFlagStore | undefined,
+  ownerScopeId: ScopeId,
+): Promise<boolean> {
+  return flags ? flags.enabled("external_app_sharing", ownerScopeId) : Promise.resolve(false);
+}
